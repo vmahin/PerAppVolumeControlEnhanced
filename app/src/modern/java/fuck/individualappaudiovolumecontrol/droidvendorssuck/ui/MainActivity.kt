@@ -44,6 +44,7 @@ import fuck.individualappaudiovolumecontrol.droidvendorssuck.R
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.ActiveAppStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AccessibilityUtils
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.DiagnosticsStore
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.DeferredPreferenceStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.ModuleInstaller
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.MarkerStyle
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.NotificationPrefs
@@ -58,6 +59,7 @@ import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeUiState
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.withBiggerThumb
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.consumeHorizontalDrags
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.service.PlaybackControllerService
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.service.RootKeyDetector
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.service.VolumeOverlayService
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.ui.SeekBarTicksView
 import java.text.SimpleDateFormat
@@ -126,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     private val lastNonZeroVolumes = mutableMapOf<String, Float>()
     private val handler = Handler(Looper.getMainLooper())
     private val diagnosticsStore by lazy { DiagnosticsStore(this) }
+    private val uiPrefsStore by lazy { DeferredPreferenceStore(this, PREFS_NAME) }
     private val notificationPrefs by lazy { NotificationPrefs(this) }
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -367,7 +370,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         accessibilityStatusView = TextView(this).apply {
-            text = "Volume key listener: checking..."
+            text = "Key detection: checking..."
             textSize = 12f
             setPadding(0, 0, 0, 8)
         }
@@ -659,11 +662,9 @@ class MainActivity : AppCompatActivity() {
 
         outputOnlyToggle = CheckBox(this).apply {
             text = "Only show output-routed apps"
-            isChecked = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .getBoolean(KEY_OUTPUT_ONLY, false)
+            isChecked = uiPrefsStore.getBoolean(KEY_OUTPUT_ONLY, false)
             setOnCheckedChangeListener { _, isChecked ->
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit().putBoolean(KEY_OUTPUT_ONLY, isChecked).apply()
+                uiPrefsStore.update { put(KEY_OUTPUT_ONLY, isChecked) }
                 updatePresetApps()
             }
         }
@@ -753,6 +754,7 @@ class MainActivity : AppCompatActivity() {
         updateControlStatus()
         updateOverlayStatus()
         ensureOverlayWatcher()
+        maybeStartRootKeyDetector()
         updateBluetoothPermissionButton()
         audioManager.registerAudioPlaybackCallback(playbackCallback, null)
         loadPresetApps()
@@ -764,6 +766,64 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(refreshRunnable)
         audioManager.unregisterAudioPlaybackCallback(playbackCallback)
         super.onPause()
+    }
+
+    /**
+     * Starts the root key detector when root key mode is enabled. Idempotent:
+     * [RootKeyDetector.startDetector] no-ops while the detector is already
+     * running, so this is safe on every resume. Falls back to the Accessibility
+     * service path when root is unavailable (per OverlayPrefs).
+     */
+    private fun maybeStartRootKeyDetector() {
+        if (!overlayPrefs.isRootKeyModeEnabled()) return
+        RootKeyDetector.startDetector(
+            service = this,
+            onEvent = ::handleRootKeyEvent,
+            config = RootKeyDetector.Config(
+                useRoot = true,
+                fallBackToAccessibility = overlayPrefs.isFallbackToAccessibilityEnabled(),
+            )
+        )
+    }
+
+    /**
+     * Forwards root-detected volume key presses to the existing overlay
+     * trigger, mirroring [VolumeKeyAccessibilityService.onKeyEvent] so the two
+     * paths behave identically (same gates, same ACTION_SHOW intent).
+     */
+    private fun handleRootKeyEvent(event: RootKeyDetector.KeyEvent) {
+        if (event.action != RootKeyDetector.KeyAction.PRESSED) return
+        if (!overlayPrefs.isOverlayEnabled()) return
+        if (overlayPrefs.isOverlayPaused()) return
+        if (overlayPrefs.shouldSuppressForFocusedPackage()) return
+        if (overlayPrefs.isVolumeKeyOnlyWhenPlayingEnabled()) {
+            overlayPrefs.ensureDefaultIgnoreList(packageManager)
+            val hasNonIgnored = PlaybackUtils.hasNonIgnoredPlayback(
+                context = this,
+                packageManager = packageManager,
+                overlayPrefs = overlayPrefs,
+                diagnosticsStore = diagnosticsStore
+            )
+            if (!hasNonIgnored) return
+        }
+        val snoozeUntil = overlayPrefs.getOverlaySnoozeUntil()
+        if (snoozeUntil > 0L && SystemClock.elapsedRealtime() < snoozeUntil) {
+            return
+        }
+        val intent = Intent(this, VolumeOverlayService::class.java).apply {
+            action = VolumeOverlayService.ACTION_SHOW
+            putExtra(
+                VolumeOverlayService.EXTRA_SHOW_REASON,
+                VolumeOverlayService.SHOW_REASON_ACCESSIBILITY
+            )
+        }
+        try {
+            startService(intent)
+        } catch (t: Throwable) {
+            diagnosticsStore.recordLastError(
+                "Overlay start failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+            )
+        }
     }
 
     private fun updateActiveApps(forceRootRefresh: Boolean = false) {
@@ -1209,8 +1269,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun filterPresetEntries(entries: List<AppEntry>): List<AppEntry> {
         val userId = selectedProfileUserId
-        val outputOnly = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(KEY_OUTPUT_ONLY, false)
+        val outputOnly = uiPrefsStore.getBoolean(KEY_OUTPUT_ONLY, false)
         return entries.filter { entry ->
             val matchesProfile = if (userId == null) true else entry.key.userId == userId || entry.key.userId == null
             val matchesOutput = if (!outputOnly) true else volumeStore.getOutputDevice(entry.key) != null
@@ -1513,25 +1572,41 @@ class MainActivity : AppCompatActivity() {
     private fun updateOverlayStatus() {
         val canDraw = canDrawOverlays()
         val accessibilityEnabled = isAccessibilityServiceEnabled()
+        val rootKeyMode = overlayPrefs.isRootKeyModeEnabled()
+        val rootAvailable = RootShell.isAvailable()
+        val rootProcessRunning = overlayPrefs.isRootKeyProcessRunning()
         overlayStatusView.text = if (canDraw) {
             "Overlay permission: granted"
         } else {
             "Overlay permission: not granted"
         }
-        accessibilityStatusView.text = if (accessibilityEnabled) {
-            "Volume key listener: enabled"
-        } else {
-            "Volume key listener: disabled (enable Accessibility service)"
+        accessibilityStatusView.text = when {
+            rootKeyMode && rootAvailable && rootProcessRunning -> "Root keys: active"
+            rootKeyMode && rootAvailable -> "Root keys: starting"
+            rootKeyMode && !rootAvailable && overlayPrefs.isFallbackToAccessibilityEnabled() ->
+                "Root keys: unavailable - Accessibility: enabling"
+            rootKeyMode -> "Root keys: unavailable"
+            accessibilityEnabled -> "Accessibility: enabled"
+            else -> "Accessibility: disabled (enable Accessibility service)"
+        }
+        val warnForRoot = rootKeyMode && !rootAvailable
+        val warnForAccessibility = !rootKeyMode && !accessibilityEnabled
+        accessibilityWarningView.text = when {
+            warnForRoot ->
+                "Overlay enabled, but root keys are unavailable. Enable the Accessibility service for reliable volume-button triggers."
+            warnForAccessibility ->
+                "Overlay enabled, but volume key listener is off. Enable Accessibility service for reliable volume-button triggers."
+            else -> accessibilityWarningView.text
         }
         accessibilityWarningView.visibility = if (
-            overlayPrefs.isOverlayEnabled() && !accessibilityEnabled
+            overlayPrefs.isOverlayEnabled() && (warnForRoot || warnForAccessibility)
         ) {
             View.VISIBLE
         } else {
             View.GONE
         }
         overlayPermissionButton.isEnabled = !canDraw
-        accessibilityButton.isEnabled = !accessibilityEnabled
+        accessibilityButton.isEnabled = !accessibilityEnabled && !(rootKeyMode && rootAvailable)
         overlayShowButton.isEnabled = canDraw
         if (!canDraw && overlayPrefs.isOverlayEnabled()) {
             overlayPrefs.setOverlayEnabled(false)

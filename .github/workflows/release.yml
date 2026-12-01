@@ -1,0 +1,196 @@
+name: Release APK + Module
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag name (default: next patch version)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Release notes body'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and latest tag
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            VERSION="${{ inputs.tag_name }}"
+          else
+            VERSION="${{ github.ref_name }}"
+          fi
+
+          # Default: next patch version after the latest vX.Y.Z tag
+          LATEST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v0.0.0')"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(echo "$LATEST_TAG" | python3 -c 'import sys; t=sys.stdin.read().strip(); p=t.split("."); p[-1]=str(int(p[-1])+1); print(".".join(p))')"
+          fi
+
+          # Normalize to a v-prefixed version
+          case "$VERSION" in
+            v*) ;;
+            *) VERSION="v${VERSION}" ;;
+          esac
+
+          echo "next_version=$VERSION" >> $GITHUB_OUTPUT
+          echo "latest_tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+          echo "Resolved version: $VERSION (latest tag: $LATEST_TAG)"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.13
+
+      - name: Build modern debug APK
+        run: gradle :app:assembleModernDebug --no-daemon
+
+      - name: Package Magisk module
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AAPT2=$(find "$SDK/build-tools" -name aapt2 2>/dev/null | sort -V | tail -1)
+          if [ -z "$AAPT2" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+            AAPT2=$(find "$SDK/build-tools" -name aapt2 | sort -V | tail -1)
+          fi
+          echo "Using $AAPT2"
+          export PATH="$(dirname "$AAPT2"):$PATH"
+          chmod +x module/package.sh
+          ./module/package.sh app/build/outputs/apk/modern/debug/app-modern-debug.apk IndividualAppAudioVolumeControl-magisk.zip
+
+      - name: Create build zip
+        run: |
+          VERSION="${{ steps.version.outputs.next_version }}"
+          ZIP_NAME="build-${VERSION}.zip"
+          zip -j "$ZIP_NAME" \
+            app/build/outputs/apk/modern/debug/app-modern-debug.apk \
+            IndividualAppAudioVolumeControl-magisk.zip
+          test -s "$ZIP_NAME" || exit 1
+
+      - name: Create CHANGELOG entry
+        id: changelog
+        run: |
+          VERSION="${{ steps.version.outputs.next_version }}"
+          python3 - "$VERSION" <<'PY'
+          import sys
+          version = sys.argv[1]
+          entry = (
+              f'## {version}\n'
+              '### Added\n'
+              '- root volume-key detection with no accessibility service.\n'
+              '### Changed\n'
+              '- (see commits below)\n'
+              '### Fixed\n'
+              '- (see commits below)\n'
+          )
+          try:
+              with open('CHANGELOG.md') as f:
+                  content = f.read()
+          except FileNotFoundError:
+              content = ''
+          if f'## {version}' not in content:
+              with open('CHANGELOG.md', 'w') as w:
+                  w.write(entry + content)
+          PY
+          echo "changelog_updated=true" >> $GITHUB_OUTPUT
+
+      - name: Get commit list
+        id: commits
+        run: |
+          LATEST_TAG="${{ steps.version.outputs.latest_tag }}"
+          if [ -n "$LATEST_TAG" ]; then
+            COMMITS="$(git log "${LATEST_TAG}..HEAD" --pretty=format:'- %s')"
+          else
+            COMMITS="$(git log --pretty=format:'- %s')"
+          fi
+          {
+            echo "commits<<EOF"
+            echo "$COMMITS"
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
+
+      - name: Create or update GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NOTES_INPUT: ${{ inputs.release_notes }}
+        run: |
+          VERSION="${{ steps.version.outputs.next_version }}"
+          LATEST_TAG="${{ steps.version.outputs.latest_tag }}"
+
+          # Branch pushes (e.g. master) only build and upload the artifact.
+          if [[ "$VERSION" == "master" || "$VERSION" == "main" ]]; then
+            echo "Branch push (${VERSION}) - skipping release creation; build artifact only."
+            exit 0
+          fi
+
+          NOTES_FILE=$(mktemp)
+          {
+            if [ -n "$LATEST_TAG" ]; then
+              echo "## Changes since ${LATEST_TAG}"
+            else
+              echo "## Changes"
+            fi
+            echo
+            git log "${LATEST_TAG}..HEAD" --pretty=format:'- %s' 2>/dev/null || git log --pretty=format:'- %s'
+            if [ -f CHANGELOG.md ]; then
+              echo
+              echo "---"
+              head -20 CHANGELOG.md
+            fi
+          } > "$NOTES_FILE"
+
+          if [ -n "$RELEASE_NOTES_INPUT" ]; then
+            RELEASE_NOTES="$RELEASE_NOTES_INPUT"
+          else
+            RELEASE_NOTES="$(cat "$NOTES_FILE")"
+          fi
+
+          if gh release view "${VERSION}" > /dev/null 2>&1; then
+            echo "Release ${VERSION} already exists, uploading assets..."
+            gh release upload "${VERSION}" \
+              "build-${VERSION}.zip" \
+              IndividualAppAudioVolumeControl-magisk.zip \
+              app/build/outputs/apk/modern/debug/app-modern-debug.apk \
+              --clobber
+          else
+            gh release create "${VERSION}" \
+              --title "${VERSION}" \
+              --notes "$RELEASE_NOTES" \
+              "build-${VERSION}.zip" \
+              IndividualAppAudioVolumeControl-magisk.zip
+          fi
+
+      - name: Upload release artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.version.outputs.next_version }}
+          path: |
+            app/build/outputs/apk/modern/debug/app-modern-debug.apk
+            IndividualAppAudioVolumeControl-magisk.zip

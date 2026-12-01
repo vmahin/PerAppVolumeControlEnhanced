@@ -71,6 +71,30 @@ class OverlayPrefs(context: Context) {
         store.update { put(KEY_ROOT_AUDIO_FALLBACK, enabled) }
     }
 
+    fun isRootKeyModeEnabled(): Boolean {
+        return store.getBoolean(KEY_ROOT_KEY_MODE, true)
+    }
+
+    fun setRootKeyMode(enabled: Boolean) {
+        store.update { put(KEY_ROOT_KEY_MODE, enabled) }
+    }
+
+    fun isFallbackToAccessibilityEnabled(): Boolean {
+        return store.getBoolean(KEY_ROOT_FALLBACK_ENABLED, true)
+    }
+
+    fun setFallbackToAccessibilityEnabled(enabled: Boolean) {
+        store.update { put(KEY_ROOT_FALLBACK_ENABLED, enabled) }
+    }
+
+    fun isRootKeyProcessRunning(): Boolean {
+        return store.getBoolean(KEY_ROOT_PROCESS_RUNNING, false)
+    }
+
+    fun setRootKeyProcessRunning(running: Boolean) {
+        store.update { put(KEY_ROOT_PROCESS_RUNNING, running) }
+    }
+
     fun getOverlayFocusBlockList(): Set<String> {
         return store.getStringSet(KEY_OVERLAY_FOCUS_BLOCKLIST) ?: emptySet()
     }
@@ -177,5 +201,8 @@ class OverlayPrefs(context: Context) {
         private const val KEY_OVERLAY_PAUSED = "overlay_paused"
         private const val KEY_OVERLAY_DISMISS_OUTSIDE = "overlay_dismiss_outside"
         private const val KEY_ROOT_AUDIO_FALLBACK = "overlay_root_audio_fallback"
+        private const val KEY_ROOT_KEY_MODE = "overlay_root_key_mode"
+        private const val KEY_ROOT_FALLBACK_ENABLED = "overlay_root_fallback_enabled"
+        private const val KEY_ROOT_PROCESS_RUNNING = "overlay_root_key_process_running"
     }
 }

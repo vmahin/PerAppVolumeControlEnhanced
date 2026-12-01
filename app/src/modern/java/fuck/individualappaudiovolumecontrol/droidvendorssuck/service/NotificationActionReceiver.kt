@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.DeferredPreferenceStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.NotificationPrefs
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.SetupStatus
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeStore
@@ -71,13 +72,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     private fun rememberNonZero(context: Context, key: VolumeStore.VolumeKey, value: Float) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putFloat(key.storageKey(), value).apply()
+        deferredStore(context).update { put(key.storageKey(), value) }
     }
 
     private fun readNonZero(context: Context, key: VolumeStore.VolumeKey): Float? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return if (prefs.contains(key.storageKey())) prefs.getFloat(key.storageKey(), 1f) else null
+        return deferredStore(context).getFloat(key.storageKey())
     }
 
     private fun updateNotificationPage(context: Context, delta: Int) {
@@ -99,5 +98,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val EXTRA_PERCENT = "percent"
         const val USER_ID_NONE = -1
         private const val PREFS_NAME = "notif_volume"
+
+        @Volatile
+        private var store: DeferredPreferenceStore? = null
+
+        private fun deferredStore(context: Context): DeferredPreferenceStore {
+            return store ?: DeferredPreferenceStore(context.applicationContext, PREFS_NAME)
+                .also { store = it }
+        }
     }
 }
