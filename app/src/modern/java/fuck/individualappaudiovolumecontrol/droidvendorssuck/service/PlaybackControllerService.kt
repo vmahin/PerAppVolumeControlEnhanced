@@ -868,7 +868,11 @@ class PlaybackControllerService : Service() {
         return keys.mapNotNull { key ->
             if (overlayPrefs.isOverlayIgnored(key)) return@mapNotNull null
             val label = resolveLabel(key.packageName)
-            val volume = volumeStore.getVolume(key) ?: 1f
+            // Prefer the last read-back real volume so the notification's Mute/Unmute
+            // text and progress agree with the overlay and the main list, which show
+            // the real value; only fall back to the stored target when unknown.
+            val storedVolume = volumeStore.getVolume(key) ?: 1f
+            val volume = VolumeUiState.realPercentOrNull(key.storageKey())?.div(100f) ?: storedVolume
             NotificationEntry(
                 packageName = key.packageName,
                 userId = key.userId,

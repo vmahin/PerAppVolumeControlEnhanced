@@ -15,6 +15,10 @@ package fuck.individualappaudiovolumecontrol.droidvendorssuck.core
  *    apply (0-100). When an apply fails or the app changed its own volume, the
  *    sliders show this real value instead of the un-applied target, so the UI
  *    reflects reality and never silently disagrees with it.
+ *  - [lastNonZeroPercent]: the last non-zero volume (0-100) remembered before a
+ *    mute. The mute buttons in the main list, the overlay and the notification
+ *    all read and write this single shared map, so all three surfaces restore
+ *    the same value after unmute.
  *
  * All access is synchronized; the controller service writes [setRealPercent]
  * from its apply worker thread while the UI reads it on the main thread.
@@ -23,6 +27,7 @@ object VolumeUiState {
     private val lock = Any()
     private val touching = mutableSetOf<String>()
     private val realPercent = mutableMapOf<String, Int>()
+    private val lastNonZeroPercent = mutableMapOf<String, Int>()
 
     /** Marks a volume row (by [VolumeStore.VolumeKey.storageKey]) as being dragged or released. */
     fun setTouching(storageKey: String, active: Boolean) {
@@ -46,5 +51,19 @@ object VolumeUiState {
 
     fun clearRealPercent(storageKey: String) {
         synchronized(lock) { realPercent.remove(storageKey) }
+    }
+
+    /** Remembers the last non-zero volume (0-100) of a row before it was muted.
+     *  Shared by the main list, overlay and notification mute buttons. */
+    fun setLastNonZeroPercent(storageKey: String, percent: Int) {
+        synchronized(lock) { lastNonZeroPercent[storageKey] = percent }
+    }
+
+    /** Last remembered non-zero volume (0-100) to restore on unmute, or null. */
+    fun lastNonZeroPercentOrNull(storageKey: String): Int? =
+        synchronized(lock) { lastNonZeroPercent[storageKey] }
+
+    fun clearLastNonZeroPercent(storageKey: String) {
+        synchronized(lock) { lastNonZeroPercent.remove(storageKey) }
     }
 }

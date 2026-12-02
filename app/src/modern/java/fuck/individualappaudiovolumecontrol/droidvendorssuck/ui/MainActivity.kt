@@ -40,6 +40,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.widget.addTextChangedListener
 import android.widget.CheckBox
 import android.view.HapticFeedbackConstants
+import android.util.Log
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.R
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.ActiveAppStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AccessibilityUtils
@@ -125,7 +126,6 @@ class MainActivity : AppCompatActivity() {
     private var selectedProfileUserId: Int? = null
     private var profileUpdating: Boolean = false
     private val activeSince = mutableMapOf<String, Long>()
-    private val lastNonZeroVolumes = mutableMapOf<String, Float>()
     private val handler = Handler(Looper.getMainLooper())
     private val diagnosticsStore by lazy { DiagnosticsStore(this) }
     private val uiPrefsStore by lazy { DeferredPreferenceStore(this, PREFS_NAME) }
@@ -1087,25 +1087,41 @@ class MainActivity : AppCompatActivity() {
 
         muteButton = ImageButton(this).apply {
             background = null
-            layoutParams = LinearLayout.LayoutParams(dpToPx(32), dpToPx(32)).apply {
+            // 48dp touch target with padding so the icon keeps its current visual size.
+            setPadding(dpToPx(8), dpToPx(8), dpToPx(8), dpToPx(8))
+            layoutParams = LinearLayout.LayoutParams(dpToPx(48), dpToPx(48)).apply {
                 marginStart = dpToPx(4)
             }
+            isClickable = true
             setOnClickListener {
-                val currentVolume = volumeStore.getVolume(entry.key) ?: 1f
-                if (currentVolume > 0f) {
-                    lastNonZeroVolumes[entry.key.storageKey()] = currentVolume
-                    volumeStore.setVolume(entry.key, 0f)
-                    valueView.text = "0%"
-                    sliderRef?.progress = 0
-                    updateMuteIcon(0f)
+                // Decide mute/unmute from the CURRENT real volume (last read-back)
+                // and only fall back to the stored target when no read-back exists.
+                // The stored target can be out of sync with the real player volume
+                // (app/hardware keys/rules change it), which previously made the
+                // first tap only overwrite the stored value; the second tap worked.
+                val storageKey = entry.key.storageKey()
+                val stored = volumeStore.getVolume(entry.key) ?: 1f
+                val real = VolumeUiState.realPercentOrNull(storageKey)
+                val beforeMuted = (real ?: (stored * 100).toInt()) <= 0
+                val targetPercent: Int
+                if (!beforeMuted) {
+                    // Mute: remember the current volume in the shared state, then go to 0.
+                    VolumeUiState.setLastNonZeroPercent(storageKey, real ?: (stored * 100).toInt())
+                    targetPercent = 0
                 } else {
-                    val restored = lastNonZeroVolumes[entry.key.storageKey()] ?: 1f
-                    volumeStore.setVolume(entry.key, restored)
-                    val percent = (restored * 100).toInt()
-                    valueView.text = "$percent%"
-                    sliderRef?.progress = percent
-                    updateMuteIcon(restored)
+                    // Unmute: restore the shared last non-zero volume, else the stored target.
+                    targetPercent = VolumeUiState.lastNonZeroPercentOrNull(storageKey)
+                        ?: (stored.takeIf { it > 0f } ?: 1f).let { (it * 100).toInt() }
                 }
+                Log.i(
+                    TAG_VOL_MUTE,
+                    "app=${entry.key.packageName} before=${if (beforeMuted) "muted" else "unmuted"} " +
+                        "after=${if (targetPercent <= 0) "muted" else "unmuted"} ($targetPercent%)"
+                )
+                volumeStore.setVolume(entry.key, targetPercent / 100f)
+                valueView.text = "$targetPercent%"
+                sliderRef?.progress = targetPercent
+                updateMuteIcon(targetPercent / 100f)
                 PlaybackControllerService.requestReapply(this@MainActivity)
             }
         }
@@ -1530,7 +1546,7 @@ class MainActivity : AppCompatActivity() {
         PlaybackControllerService.requestReapply(this@MainActivity)
         valueView.text = "$displayProgress%"
         if (volume > 0f) {
-            lastNonZeroVolumes[entry.key.storageKey()] = volume
+            VolumeUiState.setLastNonZeroPercent(entry.key.storageKey(), displayProgress)
         }
     }
 
@@ -2168,6 +2184,7 @@ class MainActivity : AppCompatActivity() {
         private const val SNAP_THRESHOLD = 2
         private const val SNAP_DELTA_MAX = 2
         private const val SNAP_TIME_MIN_MS = 50L
+        private const val TAG_VOL_MUTE = "VolMute"
         private const val PREFS_NAME = "ui_prefs"
         private const val KEY_OUTPUT_ONLY = "show_output_only"
     }
