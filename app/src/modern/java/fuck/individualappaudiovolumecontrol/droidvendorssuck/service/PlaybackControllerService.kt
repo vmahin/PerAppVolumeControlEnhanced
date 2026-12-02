@@ -47,8 +47,6 @@ class PlaybackControllerService : Service() {
     private val notificationPrefs by lazy { NotificationPrefs(this) }
     private val locationRuleStore by lazy { LocationRuleStore(this) }
     private val locationRuleManager by lazy { LocationRuleManager(this) }
-    private val lastApplied = mutableMapOf<String, Float>()
-    private val lastRealByKey = mutableMapOf<String, Float>()
     private val applyExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "VolApply").apply { isDaemon = true }
     }
@@ -158,7 +156,6 @@ class PlaybackControllerService : Service() {
         var routeMissing = 0
         var routeFailed = 0
         val routeDetails = mutableListOf<String>()
-        val activeKeys = mutableSetOf<String>()
         val activeEntries = mutableSetOf<String>()
         val activeVolumeKeys = mutableSetOf<VolumeStore.VolumeKey>()
         val activeConfigs = mutableListOf<ActiveConfig>()
@@ -203,39 +200,53 @@ class PlaybackControllerService : Service() {
                 }
                 continue
             }
-            activeKeys.add(key)
-            val current = lastApplied[key]
-            if (current != null && current == desiredVolume) {
-                // Only skip when the real volume was also verified to match: the
-                // app may have changed its own volume since our last apply, and a
-                // blind skip would leave the real volume wrong while the sliders
-                // show the stored target (slider moves, nothing audible changes).
-                val lastReal = lastRealByKey[key]
-                if (lastReal != null && abs(lastReal - desiredVolume) <= VOLUME_EPSILON) continue
-            }
+            // No "same as last value" skip: every reapply must reach the player.
+            // The real volume can drift (hardware volume keys, the app changing
+            // its own volume) while lastApplied would still claim it matched, so
+            // a skip here is what made the first touch at an unchanged value do
+            // nothing. The readback below verifies and, on mismatch, retries once.
 
             val applyStart = SystemClock.elapsedRealtime()
             val applied = PlaybackUtils.applyVolumeToPlayer(entry.config, desiredVolume)
             applyAttempted += 1
             val requestedPct = (desiredVolume * 100).roundToInt()
             if (applied) {
-                lastApplied[key] = desiredVolume
                 appliedCount += 1
                 val real = PlaybackUtils.readPlayerVolume(entry.config)
                 if (real != null) {
-                    lastRealByKey[key] = real
                     val realPct = (real * 100).roundToInt()
                     VolumeUiState.setRealPercent(volumeKey.storageKey(), realPct)
                     if (abs(real - desiredVolume) > VOLUME_EPSILON) {
-                        val msg = "app=$packageName requested=$requestedPct% real=$realPct%"
-                        Log.w(TAG_VOL_SLIDER, "readback mismatch $msg")
-                        diagnosticsStore.recordVolumeApplyIssue("readback mismatch: $msg")
+                        // The first apply did not take (player not ready yet, or
+                        // the value was clamped/changed by the app): apply once
+                        // more, then report the outcome on the VolSlider tag.
+                        val retryStart = SystemClock.elapsedRealtime()
+                        val reapplied = PlaybackUtils.applyVolumeToPlayer(entry.config, desiredVolume)
+                        val realAfter = PlaybackUtils.readPlayerVolume(entry.config)
+                        if (realAfter != null) {
+                            VolumeUiState.setRealPercent(
+                                volumeKey.storageKey(),
+                                (realAfter * 100).roundToInt()
+                            )
+                        }
+                        val result = when {
+                            !reapplied -> "failed"
+                            realAfter == null -> "unverified"
+                            abs(realAfter - desiredVolume) <= VOLUME_EPSILON -> "ok"
+                            else -> "mismatch"
+                        }
+                        Log.w(
+                            TAG_VOL_SLIDER,
+                            "retry app=$packageName requested=$requestedPct% real=$realPct% " +
+                                "result=$result timeMs=" +
+                                (SystemClock.elapsedRealtime() - retryStart)
+                        )
+                        if (result == "failed" || result == "mismatch") {
+                            diagnosticsStore.recordVolumeApplyIssue(
+                                "reapply $result: app=$packageName requested=$requestedPct% real=$realPct%"
+                            )
+                        }
                     }
-                } else {
-                    // Read-back unavailable (API < 33): the player accepted the
-                    // value synchronously, so trust it so the lastApplied skip
-                    // keeps working on older Android versions.
-                    lastRealByKey[key] = desiredVolume
                 }
                 Log.d(
                     TAG_VOL_SLIDER,
@@ -312,8 +323,6 @@ class PlaybackControllerService : Service() {
                 }
             }
         }
-        lastApplied.keys.retainAll(activeKeys)
-        lastRealByKey.keys.retainAll(activeKeys)
         lastPausedKeys.retainAll(pauseAppliedKeys)
         diagnosticsStore.recordLastApply(appliedCount)
         val usersSummary = if (userCounts.isEmpty()) {
@@ -378,10 +387,10 @@ class PlaybackControllerService : Service() {
      *    flag; when the running apply finishes, the loop re-runs once and reads
      *    the LATEST stored values (so the last slider position always reaches
      *    the player).
-     *  - The loop keeps re-running while requests keep arriving during a drag
-     *    (inherently rate-limited to one apply per apply-duration) and stops
-     *    once no request arrived during the final run — the final value has
-     *    then been applied.
+     *  - The loop keeps re-running while requests keep arriving during a drag,
+     *    rate-limited to one apply per [APPLY_MIN_INTERVAL_MS] (50 ms), and stops
+     *    once no request arrived during the final run — the exact final value on
+     *    release has then been applied and is never dropped.
      */
     private fun scheduleApply() {
         val startRun = synchronized(applyLock) {
@@ -397,7 +406,18 @@ class PlaybackControllerService : Service() {
         if (!startRun) return
         applyExecutor.execute {
             try {
+                var lastRunAt = 0L
                 do {
+                    // Space consecutive applies at least 50 ms apart so a fast
+                    // drag (10-16 ms per progress event) does not flood the
+                    // player with binder calls. The pending loop below never
+                    // drops a request: the final value is always applied.
+                    val now = SystemClock.elapsedRealtime()
+                    if (lastRunAt != 0L) {
+                        val waitMs = APPLY_MIN_INTERVAL_MS - (now - lastRunAt)
+                        if (waitMs > 0) Thread.sleep(waitMs)
+                    }
+                    lastRunAt = SystemClock.elapsedRealtime()
                     safeApplyVolumes(
                         PlaybackUtils.getActivePlaybackConfigurationsSafe(this, diagnosticsStore)
                     )
@@ -966,6 +986,7 @@ class PlaybackControllerService : Service() {
         private const val TAG = "PlaybackController"
         private const val TAG_VOL_SLIDER = "VolSlider"
         private const val VOLUME_EPSILON = 0.02f
+        private const val APPLY_MIN_INTERVAL_MS = 50L
         private const val CHANNEL_ID = "app_volume_control"
         private const val NOTIFICATION_ID = 1001
         const val ACTION_REAPPLY = "fuck.individualappaudiovolumecontrol.droidvendorssuck.action.REAPPLY"
