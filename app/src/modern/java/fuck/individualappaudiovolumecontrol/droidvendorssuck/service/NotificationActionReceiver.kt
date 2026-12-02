@@ -3,13 +3,12 @@ package fuck.individualappaudiovolumecontrol.droidvendorssuck.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import android.widget.Toast
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.DeferredPreferenceStore
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.MuteController
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.NotificationPrefs
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.SetupStatus
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeStore
-import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeUiState
 
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -54,33 +53,20 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 PlaybackControllerService.requestReapply(context)
             }
             ACTION_TOGGLE_MUTE -> {
-                val storageKey = key.storageKey()
-                val stored = store.getVolume(key) ?: 1f
-                val real = VolumeUiState.realPercentOrNull(storageKey)
-                val beforeMuted = (real ?: (stored * 100).toInt()) <= 0
-                val next: Float
-                if (!beforeMuted) {
-                    // Mute: remember the current volume in the shared state, then go to 0.
-                    VolumeUiState.setLastNonZeroPercent(storageKey, real ?: (stored * 100).toInt())
-                    next = 0f
-                } else {
-                    // Unmute: restore the shared last non-zero volume, else the stored
-                    // target, else the persisted notif fallback, else the previous default.
-                    val restorePercent = VolumeUiState.lastNonZeroPercentOrNull(storageKey)
-                        ?: readNonZero(context, key)?.let { (it * 100).toInt() }
-                        ?: (stored.takeIf { it > 0f } ?: 1f).let { (it * 100).toInt() }
-                    next = restorePercent / 100f
-                }
-                Log.i(
-                    TAG_VOL_MUTE,
-                    "app=$packageName before=${if (beforeMuted) "muted" else "unmuted"} " +
-                        "after=${if (next <= 0f) "muted" else "unmuted"} (${(next * 100).toInt()}%)"
-                )
-                if (next > 0f) {
-                    rememberNonZero(context, key, next)
-                }
-                store.setVolume(key, next)
-                PlaybackControllerService.requestReapply(context)
+                // Compute the target ONCE per tap from the shared per-app mute
+                // state, then apply it explicitly (never a toggle), exactly like
+                // the overlay and the in-app list. The notification label is
+                // rebuilt by the controller service after each apply with the
+                // fresh real volume, so no view correction is needed here.
+                val before = MuteController.isMuted(key, store)
+                val target = !before
+                MuteController.setMuted(
+                    key,
+                    target,
+                    store,
+                    { PlaybackControllerService.requestReapply(context) }
+                ) { /* notification label is rebuilt by the service */ }
+                MuteController.scheduleReadbackCheck(key, before, target) { }
             }
         }
     }
@@ -93,10 +79,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
     private fun rememberNonZero(context: Context, key: VolumeStore.VolumeKey, value: Float) {
         deferredStore(context).update { put(key.storageKey(), value) }
-    }
-
-    private fun readNonZero(context: Context, key: VolumeStore.VolumeKey): Float? {
-        return deferredStore(context).getFloat(key.storageKey())
     }
 
     private fun updateNotificationPage(context: Context, delta: Int) {
@@ -118,7 +100,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val EXTRA_PERCENT = "percent"
         const val USER_ID_NONE = -1
         private const val PREFS_NAME = "notif_volume"
-        private const val TAG_VOL_MUTE = "VolMute"
 
         @Volatile
         private var store: DeferredPreferenceStore? = null

@@ -25,7 +25,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.net.Uri
 import android.text.TextUtils
-import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -49,6 +48,7 @@ import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.DiagnosticsSto
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.ForegroundAppResolver
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AppIconLoader
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeUiState
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.MuteController
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.withBiggerThumb
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.consumeHorizontalDrags
 import android.widget.Toast
@@ -707,34 +707,27 @@ class VolumeOverlayService : Service() {
         updateMuteIcon(muteButton, shownPercent / 100f)
         muteButton.setOnClickListener {
             if (!rowControlsEnabled) return@setOnClickListener
-            // Decide mute/unmute from the CURRENT real volume (last read-back)
-            // and only fall back to the stored target when no read-back exists.
-            // The stored target can be out of sync with the real player volume
-            // (app/hardware keys/rules change it), which previously made the
-            // first tap only overwrite the stored value; the second tap worked.
-            val storageKey = entry.key.storageKey()
-            val stored = volumeStore.getVolume(entry.key) ?: 1f
-            val real = VolumeUiState.realPercentOrNull(storageKey)
-            val beforeMuted = (real ?: (stored * 100).toInt()) <= 0
-            val targetPercent: Int
-            if (!beforeMuted) {
-                // Mute: remember the current volume in the shared state, then go to 0.
-                VolumeUiState.setLastNonZeroPercent(storageKey, real ?: (stored * 100).toInt())
-                targetPercent = 0
-            } else {
-                // Unmute: restore the shared last non-zero volume (one value for all
-                // surfaces), else the stored target, else the previous default.
-                targetPercent = VolumeUiState.lastNonZeroPercentOrNull(storageKey)
-                    ?: (stored.takeIf { it > 0f } ?: 1f).let { (it * 100).toInt() }
+            // Compute the target ONCE per tap from the shared per-app mute
+            // state, then apply it explicitly (never a toggle). The audio apply
+            // is async, so the real read-back check below corrects the icon if
+            // the audio did not reach the target.
+            val before = MuteController.isMuted(entry.key, volumeStore)
+            val target = !before
+            MuteController.setMuted(
+                entry.key,
+                target,
+                volumeStore,
+                { PlaybackControllerService.requestReapply(this@VolumeOverlayService) }
+            ) { applied ->
+                slider.progress = applied
+                valueView.text = "$applied%"
+                updateMuteIcon(muteButton, applied / 100f)
             }
-            Log.i(
-                TAG_VOL_MUTE,
-                "app=${entry.key.packageName} before=${if (beforeMuted) "muted" else "unmuted"} " +
-                    "after=${if (targetPercent <= 0) "muted" else "unmuted"} ($targetPercent%)"
-            )
-            applyVolume(entry, targetPercent, valueView)
-            slider.progress = targetPercent
-            updateMuteIcon(muteButton, targetPercent / 100f)
+            MuteController.scheduleReadbackCheck(entry.key, before, target) {
+                if (overlayView?.parent != null && !VolumeUiState.anyTouching()) {
+                    populateList()
+                }
+            }
             scheduleHideIfEnabled()
         }
 
@@ -1298,7 +1291,6 @@ class VolumeOverlayService : Service() {
         const val ACTION_TOGGLE_PAUSE = "fuck.individualappaudiovolumecontrol.droidvendorssuck.action.TOGGLE_OVERLAY_PAUSE"
         const val EXTRA_SHOW_REASON = "fuck.individualappaudiovolumecontrol.droidvendorssuck.extra.OVERLAY_SHOW_REASON"
         const val SHOW_REASON_ACCESSIBILITY = "accessibility"
-        private const val TAG_VOL_MUTE = "VolMute"
         private const val CHANNEL_ID = "overlay_watcher"
         private const val NOTIFICATION_ID = 1201
         private const val AUTO_HIDE_MS = 3500L

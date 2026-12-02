@@ -19,6 +19,11 @@ package fuck.individualappaudiovolumecontrol.droidvendorssuck.core
  *    mute. The mute buttons in the main list, the overlay and the notification
  *    all read and write this single shared map, so all three surfaces restore
  *    the same value after unmute.
+ *  - [mutedTarget]: the shared per-app mute state. [MuteController.setMuted]
+ *    writes it once per tap, from the same target used for the apply and the
+ *    icon, so the overlay, the main list and the notification always agree on
+ *    what mute state was requested (the read-back real volume is the ground
+ *    truth and overrides it when the audio did not reach the target).
  *
  * All access is synchronized; the controller service writes [setRealPercent]
  * from its apply worker thread while the UI reads it on the main thread.
@@ -28,6 +33,7 @@ object VolumeUiState {
     private val touching = mutableSetOf<String>()
     private val realPercent = mutableMapOf<String, Int>()
     private val lastNonZeroPercent = mutableMapOf<String, Int>()
+    private val mutedTarget = mutableMapOf<String, Boolean>()
 
     /** Marks a volume row (by [VolumeStore.VolumeKey.storageKey]) as being dragged or released. */
     fun setTouching(storageKey: String, active: Boolean) {
@@ -65,5 +71,19 @@ object VolumeUiState {
 
     fun clearLastNonZeroPercent(storageKey: String) {
         synchronized(lock) { lastNonZeroPercent.remove(storageKey) }
+    }
+
+    /** Shared per-app mute state, written once per tap from the same target that
+     *  drives the apply and the icon (see [MuteController]). */
+    fun setMutedTarget(storageKey: String, muted: Boolean) {
+        synchronized(lock) { mutedTarget[storageKey] = muted }
+    }
+
+    /** Last requested mute state for a row, or null if not set yet. */
+    fun mutedTargetOrNull(storageKey: String): Boolean? =
+        synchronized(lock) { mutedTarget[storageKey] }
+
+    fun clearMutedTarget(storageKey: String) {
+        synchronized(lock) { mutedTarget.remove(storageKey) }
     }
 }

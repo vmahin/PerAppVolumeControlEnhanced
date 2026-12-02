@@ -40,7 +40,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.widget.addTextChangedListener
 import android.widget.CheckBox
 import android.view.HapticFeedbackConstants
-import android.util.Log
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.R
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.ActiveAppStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AccessibilityUtils
@@ -57,6 +56,7 @@ import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeStore
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AudioSettingsPrefs
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.AppIconLoader
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.VolumeUiState
+import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.MuteController
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.withBiggerThumb
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.core.consumeHorizontalDrags
 import fuck.individualappaudiovolumecontrol.droidvendorssuck.service.PlaybackControllerService
@@ -1094,35 +1094,28 @@ class MainActivity : AppCompatActivity() {
             }
             isClickable = true
             setOnClickListener {
-                // Decide mute/unmute from the CURRENT real volume (last read-back)
-                // and only fall back to the stored target when no read-back exists.
-                // The stored target can be out of sync with the real player volume
-                // (app/hardware keys/rules change it), which previously made the
-                // first tap only overwrite the stored value; the second tap worked.
-                val storageKey = entry.key.storageKey()
-                val stored = volumeStore.getVolume(entry.key) ?: 1f
-                val real = VolumeUiState.realPercentOrNull(storageKey)
-                val beforeMuted = (real ?: (stored * 100).toInt()) <= 0
-                val targetPercent: Int
-                if (!beforeMuted) {
-                    // Mute: remember the current volume in the shared state, then go to 0.
-                    VolumeUiState.setLastNonZeroPercent(storageKey, real ?: (stored * 100).toInt())
-                    targetPercent = 0
-                } else {
-                    // Unmute: restore the shared last non-zero volume, else the stored target.
-                    targetPercent = VolumeUiState.lastNonZeroPercentOrNull(storageKey)
-                        ?: (stored.takeIf { it > 0f } ?: 1f).let { (it * 100).toInt() }
+                // Compute the target ONCE per tap from the shared per-app mute
+                // state, then apply it explicitly (never a toggle). The audio
+                // apply is async, so the real read-back check below corrects
+                // the icon if the audio did not reach the target.
+                val before = MuteController.isMuted(entry.key, volumeStore)
+                val target = !before
+                MuteController.setMuted(
+                    entry.key,
+                    target,
+                    volumeStore,
+                    { PlaybackControllerService.requestReapply(this@MainActivity) }
+                ) { applied ->
+                    valueView.text = "$applied%"
+                    sliderRef?.progress = applied
+                    updateMuteIcon(applied / 100f)
                 }
-                Log.i(
-                    TAG_VOL_MUTE,
-                    "app=${entry.key.packageName} before=${if (beforeMuted) "muted" else "unmuted"} " +
-                        "after=${if (targetPercent <= 0) "muted" else "unmuted"} ($targetPercent%)"
-                )
-                volumeStore.setVolume(entry.key, targetPercent / 100f)
-                valueView.text = "$targetPercent%"
-                sliderRef?.progress = targetPercent
-                updateMuteIcon(targetPercent / 100f)
-                PlaybackControllerService.requestReapply(this@MainActivity)
+                MuteController.scheduleReadbackCheck(entry.key, before, target) {
+                    if (!VolumeUiState.anyTouching()) {
+                        updateActiveApps()
+                        updateLastUpdated()
+                    }
+                }
             }
         }
 
@@ -2184,7 +2177,6 @@ class MainActivity : AppCompatActivity() {
         private const val SNAP_THRESHOLD = 2
         private const val SNAP_DELTA_MAX = 2
         private const val SNAP_TIME_MIN_MS = 50L
-        private const val TAG_VOL_MUTE = "VolMute"
         private const val PREFS_NAME = "ui_prefs"
         private const val KEY_OUTPUT_ONLY = "show_output_only"
     }
